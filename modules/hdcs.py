@@ -1,14 +1,16 @@
-"""Hierarchical differentiated cross-scenario sharing models."""
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from modules.layers import CrossNetwork, FactorizationMachine, FeatureEmbedding, MultiLayerPerceptron
+from .layers import (
+    CrossNetwork,
+    FactorizationMachine,
+    FeatureEmbedding,
+    MultiLayerPerceptron,
+)
 
 
 class StraightThroughGate(torch.autograd.Function):
-
     @staticmethod
     def forward(ctx, value):
         return (value > 0).to(value.dtype)
@@ -19,7 +21,6 @@ class StraightThroughGate(torch.autograd.Function):
 
 
 class SoftAllocator(nn.Module):
-
     def __init__(self, input_dim, hidden_dims, dropout, use_bn):
         super().__init__()
         self.network = MultiLayerPerceptron(
@@ -39,15 +40,14 @@ class SoftAllocator(nn.Module):
 
 
 class HDCSModel(nn.Module):
-
-    def __init__(self, opt, backbone):
+    def __init__(self, opt, backbone, threshold=0.5):
         super().__init__()
         self.latent_dim = opt["latent_dim"]
         self.feature_num = opt["feat_num"]
         self.field_num = opt["field_num"]
         self.domain_num = opt["domain_num"]
         self.backbone = backbone
-        self.threshold = opt.get("threshold", 0.5)
+        self.threshold = threshold
         self.dropout = opt["mlp_dropout"]
         self.use_bn = opt["use_bn"]
         self.backbone_dims = list(opt.get("mlp_dims", [1024, 512, 256]))
@@ -76,7 +76,6 @@ class HDCSModel(nn.Module):
 
         self.representation_dim = self.hdcs_dims[-1]
 
-
         self.shared_projector = self._make_hdcs_fnn(backbone_output_dim)
         self.scenario_specific_branches = nn.ModuleList(
             self._make_hdcs_fnn(self.representation_dim) for _ in range(self.domain_num)
@@ -85,32 +84,31 @@ class HDCSModel(nn.Module):
             nn.Linear(self.representation_dim, 1) for _ in range(self.domain_num)
         )
 
-
-        self.selector_shared = self._make_hdcs_fnn(self.representation_dim)
+        self.selector_shared = self._make_hdcs_fnn(self.representation_dim, routing=True)
         self.selector_target_branches = nn.ModuleList(
-            self._make_hdcs_fnn(self.representation_dim) for _ in range(self.domain_num)
+            self._make_hdcs_fnn(self.representation_dim, routing=True)
+            for _ in range(self.domain_num)
         )
         self.selector_heads = nn.ModuleList(
             nn.Linear(self.representation_dim, 1) for _ in range(self.domain_num)
         )
 
-
         self.allocator = SoftAllocator(
             self.representation_dim,
             self.hdcs_dims,
             self.dropout,
-            self.use_bn,
+            use_bn=True,
         )
 
         self.apply(self._initialize_module)
 
-    def _make_hdcs_fnn(self, input_dim):
+    def _make_hdcs_fnn(self, input_dim, routing=False):
         return MultiLayerPerceptron(
             input_dim,
             self.hdcs_dims,
             self.dropout,
             output_layer=False,
-            use_bn=self.use_bn,
+            use_bn=routing or self.use_bn,
         )
 
     @staticmethod
@@ -164,86 +162,72 @@ class HDCSModel(nn.Module):
         domain_indices = self._domain_indices(domain)
         return native_logits.gather(1, domain_indices.unsqueeze(1))
 
-    def forward(self, features, domain):
-        domain_indices = self._domain_indices(domain)
-        shared_representation, specific_representations, native_logits = self._native_representations(features)
+    def _targets(self, specific):
+        common = self.selector_shared(specific.mean(dim=1))
+        return torch.stack([branch(common) for branch in self.selector_target_branches], dim=1)
 
-
-        fused_representation = specific_representations.mean(dim=1)
-        selector_common = self.selector_shared(fused_representation)
-
-
-        selector_representations = torch.stack(
-            [branch(selector_common) for branch in self.selector_target_branches],
-            dim=1,
+    def _probabilities(self, targets):
+        logits = torch.cat(
+            [head(targets[:, i]) for i, head in enumerate(self.selector_heads)], dim=1
         )
-        selector_logits = torch.cat(
-            [
-                head(selector_representations[:, index, :])
-                for index, head in enumerate(self.selector_heads)
-            ],
-            dim=1,
+        return logits.sigmoid()
+
+    def warmup_loss(self, features, domain, selection):
+        """Distill cross-scenario decisions."""
+        _, specific, _ = self._native_representations(features)
+        probs = self._probabilities(self._targets(specific))
+        errors = F.binary_cross_entropy(probs, selection.float(), reduction="none")
+        cross = 1 - F.one_hot(self._domain_indices(domain), self.domain_num)
+        return (errors * cross).sum() / cross.sum()
+
+    def forward(self, features, domain, selection=None):
+        """Use fixed DCS masks or learn the gates jointly."""
+        shared, specific, native = self._native_representations(features)
+        source = self._domain_indices(domain)[:, None]
+        cross = torch.ones_like(native).scatter_(1, source, 0.0)
+        if selection is None:
+            targets = self._targets(specific)
+            probability = self._probabilities(targets)
+            decision = StraightThroughGate.apply(probability - self.threshold)
+        else:
+            if selection.shape != native.shape:
+                raise ValueError("Expected one DCS decision per row and target")
+            targets = self._targets(specific.detach())
+            probability = None
+            decision = selection.detach().to(native.dtype)
+
+        alpha = self.allocator(targets) * cross
+        if selection is None:
+            mixed = alpha.unsqueeze(-1) * shared.unsqueeze(1) + (1 - alpha.unsqueeze(-1)) * specific
+            transfer = torch.cat(
+                [head(mixed[:, i]) for i, head in enumerate(self.prediction_heads)], dim=1
+            )
+        else:
+            weights = torch.cat([head.weight for head in self.prediction_heads])
+            biases = torch.cat([head.bias for head in self.prediction_heads])
+            transfer = torch.lerp(native, F.linear(shared, weights, biases), alpha)
+
+        return dict(
+            native_logits=native,
+            transfer_logits=transfer,
+            transfer_probability=probability,
+            hard_decision=decision * cross,
+            allocation_weight=alpha,
+            cross_scenario_mask=cross,
         )
-        transfer_probability = torch.sigmoid(selector_logits)
-
-        source_one_hot = F.one_hot(domain_indices, num_classes=self.domain_num).to(transfer_probability.dtype)
-        cross_scenario_mask = 1.0 - source_one_hot
-        hard_decision = StraightThroughGate.apply(transfer_probability - self.threshold)
-        hard_decision = hard_decision * cross_scenario_mask
-
-        allocation_weight = self.allocator(selector_representations) * cross_scenario_mask
-        mixed_representation = (
-            allocation_weight.unsqueeze(-1) * shared_representation.unsqueeze(1)
-            + (1.0 - allocation_weight.unsqueeze(-1)) * specific_representations
-        )
-        transfer_logits = torch.cat(
-            [
-                head(mixed_representation[:, index, :])
-                for index, head in enumerate(self.prediction_heads)
-            ],
-            dim=1,
-        )
-
-        return {
-            "native_logits": native_logits,
-            "transfer_logits": transfer_logits,
-            "transfer_probability": transfer_probability,
-            "hard_decision": hard_decision,
-            "allocation_weight": allocation_weight,
-            "cross_scenario_mask": cross_scenario_mask,
-        }
 
 
-class MaskDNN(HDCSModel):
-    def __init__(self, opt):
-        super().__init__(opt, backbone="dnn")
-
-
-class MaskDeepFM(HDCSModel):
-    def __init__(self, opt):
-        super().__init__(opt, backbone="deepfm")
-
-
-class MaskDeepCross(HDCSModel):
-    def __init__(self, opt):
-        super().__init__(opt, backbone="dcn")
-
-
-def getOptim(network, optim, lr, l2):
-    optimizer_name = optim.lower()
-    if optimizer_name == "sgd":
-        return torch.optim.SGD(network.parameters(), lr=lr, weight_decay=l2)
-    if optimizer_name == "adam":
-        return torch.optim.Adam(network.parameters(), lr=lr, weight_decay=l2)
-    raise ValueError(f"Invalid optimizer type: {optim}")
-
-
-def getModel(model: str, opt):
-    model_name = model.lower()
-    if model_name == "deepfm":
-        return MaskDeepFM(opt)
-    if model_name == "dcn":
-        return MaskDeepCross(opt)
-    if model_name == "dnn":
-        return MaskDNN(opt)
-    raise ValueError(f"Invalid model type: {model}")
+def hdcs_loss(outputs, label, domain, lambda_tr, lambda1=0.0, lambda2=0.0):
+    y = label.float().reshape(-1, 1)
+    source = domain.long().reshape(-1, 1)
+    native = F.binary_cross_entropy_with_logits(outputs["native_logits"].gather(1, source), y)
+    logits = outputs["transfer_logits"]
+    gate = outputs["hard_decision"]
+    pair = F.binary_cross_entropy_with_logits(logits, y.expand_as(logits), reduction="none")
+    loss = native + lambda_tr * (pair * gate).sum(1).mean()
+    probability = outputs["transfer_probability"]
+    if probability is not None:
+        cross = outputs["cross_scenario_mask"]
+        kl = (-probability.clamp_min(1e-30).log() * cross).sum() / cross.sum()
+        loss = loss + lambda1 * kl + lambda2 * gate.sum() / cross.sum()
+    return loss

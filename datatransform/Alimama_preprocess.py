@@ -1,5 +1,3 @@
-"""Merge the public AliMama tables and create chronological train/test CSVs."""
-
 import argparse
 from pathlib import Path
 

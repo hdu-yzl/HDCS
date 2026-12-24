@@ -1,5 +1,3 @@
-"""Convert preprocessed AliMama CSV files to HDCS TFRecords."""
-
 import argparse
 import pickle
 from pathlib import Path
@@ -35,7 +33,6 @@ def _bucket_price(value):
 
 
 def _feature_key(field, value):
-    """Build stable keys despite pandas converting integer rows to floats."""
     if pd.isna(value):
         value = "<NA>"
     elif isinstance(value, (float, np.floating)) and float(value).is_integer():
@@ -67,14 +64,16 @@ def _fit_feature_map(train_data, feature_columns, threshold):
         values = list(counts.index) if field == "price" else list(counts[counts >= threshold].index)
         for index, value in enumerate(values):
             feature_map[_feature_key(field, value)] = offset + index
-        # Reserve the final ID in every field for out-of-vocabulary values.
+        # Reserve one unknown ID per field.
         offset += len(values) + 1
         defaults[field] = len(values)
         field_offset[field] = offset
     return feature_map, defaults, field_offset
 
 
-def _write_split(data, split, output_dir, feature_columns, feature_map, field_offset, records_per_file):
+def _write_split(
+    data, split, output_dir, feature_columns, feature_map, field_offset, records_per_file
+):
     output_dir.mkdir(parents=True, exist_ok=True)
     for part, start in enumerate(range(0, len(data), records_per_file)):
         chunk = data.iloc[start : start + records_per_file]
@@ -85,12 +84,20 @@ def _write_split(data, split, output_dir, feature_columns, feature_map, field_of
                     feature_map.get(_feature_key(field, row[field]), field_offset[field] - 1)
                     for field in feature_columns
                 ]
-                writer.write(_serialize(float(row[LABEL_COLUMN]), features, float(row[DOMAIN_COLUMN])))
+                writer.write(
+                    _serialize(float(row[LABEL_COLUMN]), features, float(row[DOMAIN_COLUMN]))
+                )
 
 
 def convert(args):
     if not 0.0 < args.validation_ratio < 1.0:
         raise ValueError("validation_ratio must be between 0 and 1")
+    if args.records_per_file <= 0 or args.threshold <= 0:
+        raise ValueError("records_per_file and threshold must be positive")
+    if any(args.record_dir.glob("*.tfrecord")):
+        raise FileExistsError(
+            f"Choose an empty --record_dir to avoid mixing shards in {args.record_dir}"
+        )
     train_data = pd.read_csv(args.train_csv)
     test_data = pd.read_csv(args.test_csv)
     if "price" in train_data:
@@ -110,7 +117,11 @@ def convert(args):
 
     validation = train_data.sample(frac=args.validation_ratio, random_state=args.seed)
     training = train_data.drop(validation.index)
-    feature_map, defaults, field_offset = _fit_feature_map(training, feature_columns, args.threshold)
+    if training.empty or validation.empty or test_data.empty:
+        raise ValueError("Expected nonempty train, validation and test splits")
+    feature_map, defaults, field_offset = _fit_feature_map(
+        training, feature_columns, args.threshold
+    )
 
     args.stats_dir.mkdir(parents=True, exist_ok=True)
     for filename, value in (
@@ -121,9 +132,33 @@ def convert(args):
         with (args.stats_dir / filename).open("wb") as stream:
             pickle.dump(value, stream)
 
-    _write_split(training, "train", args.record_dir, feature_columns, feature_map, field_offset, args.records_per_file)
-    _write_split(validation, "val", args.record_dir, feature_columns, feature_map, field_offset, args.records_per_file)
-    _write_split(test_data, "test", args.record_dir, feature_columns, feature_map, field_offset, args.records_per_file)
+    _write_split(
+        training,
+        "train",
+        args.record_dir,
+        feature_columns,
+        feature_map,
+        field_offset,
+        args.records_per_file,
+    )
+    _write_split(
+        validation,
+        "val",
+        args.record_dir,
+        feature_columns,
+        feature_map,
+        field_offset,
+        args.records_per_file,
+    )
+    _write_split(
+        test_data,
+        "test",
+        args.record_dir,
+        feature_columns,
+        feature_map,
+        field_offset,
+        args.records_per_file,
+    )
 
 
 def main():

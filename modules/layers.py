@@ -1,12 +1,8 @@
-"""Reusable neural-network layers for the HDCS backbones."""
-
 import torch
 import torch.nn.functional as F
 
 
 class FeatureEmbedding(torch.nn.Module):
-    """Shared sparse feature embedding table."""
-
     def __init__(self, feature_num, latent_dim):
         super().__init__()
         self.embedding = torch.nn.Parameter(torch.empty(feature_num, latent_dim))
@@ -17,8 +13,6 @@ class FeatureEmbedding(torch.nn.Module):
 
 
 class FactorizationMachine(torch.nn.Module):
-    """Second-order factorization-machine interaction layer."""
-
     def __init__(self, reduce_sum=True):
         super().__init__()
         self.reduce_sum = reduce_sum
@@ -33,8 +27,6 @@ class FactorizationMachine(torch.nn.Module):
 
 
 class MultiLayerPerceptron(torch.nn.Module):
-    """Configurable MLP used by backbones, selectors, and allocators."""
-
     def __init__(
         self,
         input_dim,
@@ -63,8 +55,6 @@ class MultiLayerPerceptron(torch.nn.Module):
 
 
 class CrossNetwork(torch.nn.Module):
-    """Explicit feature-crossing network used by the DCN backbone."""
-
     def __init__(self, input_dim, num_layers):
         super().__init__()
         self.weights = torch.nn.ModuleList(

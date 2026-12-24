@@ -33,3 +33,9 @@ Thumbs.db
 cache/
 results/
 *.bin
+checkpoints/
+outputs/
+*.npy
+*.npz
+*.pkl
+*.csv
